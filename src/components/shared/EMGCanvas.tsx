@@ -70,6 +70,8 @@ interface EMGCanvasProps {
   className?: string;
   /** Called on each frame with the current auto-scale range (±mV) */
   onAutoScaleChange?: (range: number) => void;
+  /** Congelado: mostrar todo el registro en pantalla (todas las fases) */
+  fitAll?: boolean;
 }
 
 const MARGIN_LEFT = 52;
@@ -139,7 +141,7 @@ function niceSymmetricScale(peakAbs: number): number {
 export function EMGCanvas({
   data, frozen, markers = [], activePhase, pendingStartMs,
   onCanvasClick, onMarkerUpdate, onMarkerLabelTransform, scalePreset, showRmsEnvelope, showCalBar,
-  className, onAutoScaleChange,
+  className, onAutoScaleChange, fitAll = false,
 }: EMGCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -182,6 +184,17 @@ export function EMGCanvas({
     return data[data.length - 1].timestamp_ms - data[0].timestamp_ms;
   }, [data]);
 
+  /** Ventana visible: ~6 ms/px en vivo; todo el registro si está congelado con fitAll */
+  const visibleMsFor = useCallback((plotW: number) => {
+    if (frozen && fitAll) return Math.max(2000, totalMs());
+    return Math.max(2000, plotW * 6);
+  }, [frozen, fitAll, totalMs]);
+
+  // Al pasar a "ver todo" no debe quedar un desplazamiento previo
+  useEffect(() => {
+    if (fitAll) setScrollMs(0);
+  }, [fitAll]);
+
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -206,7 +219,7 @@ export function EMGCanvas({
     ctx.fillRect(0, 0, w, fullH);
 
     const plotW = w - MARGIN_LEFT;
-    const desiredVisibleMs = Math.max(2000, plotW * 6);
+    const desiredVisibleMs = visibleMsFor(plotW);
     const offset = frozen ? scrollMs : 0;
     const lastTs = data.length >= 2 ? data[data.length - 1].timestamp_ms : 0;
     const endTs = lastTs - offset;
@@ -811,7 +824,7 @@ export function EMGCanvas({
         ctx.fill();
       }
     }
-  }, [data, frozen, scrollMs, totalMs, markers, activePhase, pendingStartMs, scalePreset, showRmsEnvelope, showCalBar, onAutoScaleChange]);
+  }, [data, frozen, scrollMs, totalMs, visibleMsFor, markers, activePhase, pendingStartMs, scalePreset, showRmsEnvelope, showCalBar, onAutoScaleChange]);
 
   // RAF — continuous loop when auto-scaling (for smooth shrink animation)
   useEffect(() => {
@@ -919,14 +932,14 @@ export function EMGCanvas({
       const container = containerRef.current;
       if (!container) return;
       const plotW = container.clientWidth - MARGIN_LEFT;
-      const desiredVisibleMs = Math.max(2000, plotW * 6);
+      const desiredVisibleMs = visibleMsFor(plotW);
       const total = totalMs();
       const maxOff = Math.max(0, total - desiredVisibleMs);
       const step = desiredVisibleMs * 0.2;
       const delta = e.deltaX !== 0 ? e.deltaX : e.deltaY;
       setScrollMs((p) => Math.max(0, Math.min(maxOff, p + (delta > 0 ? 1 : -1) * step)));
     },
-    [frozen, data, totalMs],
+    [frozen, data, totalMs, visibleMsFor],
   );
 
   const handleMouseDown = useCallback(
@@ -1036,12 +1049,12 @@ export function EMGCanvas({
       const container = containerRef.current;
       if (!container) return;
       const plotW = container.clientWidth - MARGIN_LEFT;
-      const desiredVisibleMs = Math.max(2000, plotW * 6);
+      const desiredVisibleMs = visibleMsFor(plotW);
       const total = totalMs();
       const maxOff = Math.max(0, total - desiredVisibleMs);
       setScrollMs(Math.max(0, Math.min(maxOff, dragStartOff.current + dtMs)));
     },
-    [frozen, data, totalMs, markers, activePhase, onMarkerUpdate, onMarkerLabelTransform, findNearEdge, findLabelHit],
+    [frozen, data, totalMs, visibleMsFor, markers, activePhase, onMarkerUpdate, onMarkerLabelTransform, findNearEdge, findLabelHit],
   );
 
   const handleMouseUp = useCallback(

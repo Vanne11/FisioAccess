@@ -1,4 +1,4 @@
-import { Trash2 } from "lucide-react";
+import { Trash2, Wand2 } from "lucide-react";
 import {
   POINT_TYPES,
   INTERVAL_TYPES,
@@ -17,6 +17,9 @@ interface MarkerPanelProps {
   onDeleteMarker: (id: string) => void;
   onClearMarkers: () => void;
   pendingInterval: boolean;
+  /** Clasificar automáticamente P, Q, R, S, T en cada latido */
+  onAutoClassify?: () => void;
+  autoClassifyDisabled?: boolean;
 }
 
 export function MarkerPanel({
@@ -27,6 +30,8 @@ export function MarkerPanel({
   onDeleteMarker,
   onClearMarkers,
   pendingInterval,
+  onAutoClassify,
+  autoClassifyDisabled,
 }: MarkerPanelProps) {
   const toggle = (tool: MarkerToolType) => {
     onToolChange(activeTool === tool ? null : tool);
@@ -34,6 +39,18 @@ export function MarkerPanel({
 
   return (
     <div className="flex flex-col gap-2">
+      {onAutoClassify && (
+        <button
+          onClick={onAutoClassify}
+          disabled={autoClassifyDisabled}
+          className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs rounded bg-ecg-500/20 text-ecg-400 hover:bg-ecg-500/30 disabled:opacity-30 transition-colors"
+          title="Marca automáticamente P, Q, R, S y T en cada latido (trazados normales)"
+        >
+          <Wand2 className="h-3.5 w-3.5" />
+          Clasificar ondas
+        </button>
+      )}
+
       {/* Ondas */}
       <div className="text-[10px] text-secondary uppercase tracking-wider">
         Ondas

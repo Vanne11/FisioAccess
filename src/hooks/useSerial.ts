@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { SignalSimulator } from "@/lib/sim/types";
 
 interface PortInfo {
   name: string;
@@ -24,6 +25,8 @@ export interface DataPoint {
 
 /** Intervalo de flush al state (ms). 20Hz es suficiente para UI fluida. */
 const FLUSH_INTERVAL = 50;
+/** Cada cuánto el simulador genera las muestras pendientes (ms). */
+const SIM_TICK = 20;
 
 export function useSerial(defaultBaudRate = 115200, bufferSize = 500, mode?: string) {
   const [ports, setPorts] = useState<string[]>([]);
@@ -33,6 +36,8 @@ export function useSerial(defaultBaudRate = 115200, bufferSize = 500, mode?: str
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<DataPoint[]>([]);
   const [firmwareBpm, setFirmwareBpm] = useState<number>(0);
+  const [simulating, setSimulating] = useState(false);
+  const simTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unlistenRefs = useRef<UnlistenFn[]>([]);
   const recordingRef = useRef(false);
 
@@ -179,6 +184,46 @@ export function useSerial(defaultBaudRate = 115200, bufferSize = 500, mode?: str
     }
   }, [stopFlush, bufferSize]);
 
+  // --- Simulación: reproduce un generador sintético en tiempo real, por el
+  // mismo camino (pendingRef → flush) que los datos del puerto serie. ---
+  const stopSimulation = useCallback(() => {
+    if (simTimerRef.current) {
+      clearInterval(simTimerRef.current);
+      simTimerRef.current = null;
+    }
+    setSimulating(false);
+    recordingRef.current = false;
+    setRecording(false);
+    stopFlush();
+  }, [stopFlush]);
+
+  const startSimulation = useCallback((sim: SignalSimulator) => {
+    if (simTimerRef.current) clearInterval(simTimerRef.current);
+    setError(null);
+    const t0 = performance.now();
+    let produced = 0;
+    simTimerRef.current = setInterval(() => {
+      const due = Math.floor(((performance.now() - t0) * sim.sampleRate) / 1000);
+      // Si la pestaña estuvo en segundo plano, no generar más de 1 s de golpe
+      if (due - produced > sim.sampleRate) produced = due - sim.sampleRate;
+      while (produced < due) {
+        const s = sim.next();
+        produced++;
+        if (!recordingRef.current) continue; // igual que el serial: sin grabar se descarta
+        pendingRef.current.push({
+          timestamp_ms: s.timestamp_ms,
+          filtered: s.filtered,
+          envelope: s.envelope,
+          value: s.filtered,
+        });
+      }
+    }, SIM_TICK);
+    setSimulating(true);
+    recordingRef.current = true;
+    setRecording(true);
+    startFlush();
+  }, [startFlush]);
+
   const clearData = useCallback(() => {
     pendingRef.current = [];
     bufferRef.current = [];
@@ -196,6 +241,7 @@ export function useSerial(defaultBaudRate = 115200, bufferSize = 500, mode?: str
     return () => {
       stopListening();
       stopFlush();
+      if (simTimerRef.current) clearInterval(simTimerRef.current);
     };
   }, [stopListening, stopFlush]);
 
@@ -208,11 +254,17 @@ export function useSerial(defaultBaudRate = 115200, bufferSize = 500, mode?: str
     error,
     data,
     firmwareBpm,
+    /** true mientras se reproduce una señal sintética (sin hardware) */
+    simulating,
+    /** Hay fuente de datos activa: puerto conectado o simulación */
+    isLive: isConnected || simulating,
     refreshPorts,
     connect,
     disconnect,
     startRecording,
     stopRecording,
     clearData,
+    startSimulation,
+    stopSimulation,
   };
 }

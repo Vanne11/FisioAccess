@@ -10,6 +10,9 @@ import {
   FileText,
   Activity,
   ListChecks,
+  FlaskConical,
+  Square,
+  Maximize2,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -33,6 +36,15 @@ import { PageHeader } from "@/components/layout/PageHeader";
 import { useSerial } from "@/hooks/useSerial";
 import { ReportPreview, type ReportData, type PhaseReportEntry, captureCanvas } from "@/components/shared/ReportPreview";
 import type { EMGDataPoint } from "@/components/shared/EMGCanvas";
+import { EMGSimulator, autoCycleLevel } from "@/lib/sim/emgSim";
+
+/** Nivel de activación simulado (0..1) para cada fase del protocolo */
+const SIM_PHASE_LEVEL: Record<EMGPhaseType, number> = {
+  reposo: 0,
+  leve: 0.2,
+  maxima: 1,
+  relajacion: 0,
+};
 
 interface CalibrationStatus {
   calibrating: boolean;
@@ -276,6 +288,8 @@ export function EMGMonitor() {
   const [calibrationProgress, setCalibrationProgress] = useState(0);
   const [offsetMv, setOffsetMv] = useState(1768.0);
   const [frozen, setFrozen] = useState(false);
+  /** Congelado: ver todo el registro (todas las fases) en vez de ~7 s */
+  const [fitAll, setFitAll] = useState(false);
   const [phaseMarkers, setPhaseMarkers] = useState<EMGPhaseMarker[]>([]);
   const [activePhase, setActivePhase] = useState<EMGPhaseType | null>(null);
   const nextMarkerId = useRef(0);
@@ -335,6 +349,32 @@ export function EMGMonitor() {
     setCalibrationProgress(0);
     setOffsetMv(1768.0);
   };
+
+  // ── Simulación (paciente sano) ──
+  // El nivel de contracción lo dicta, en este orden: la calibración en curso,
+  // la fase del protocolo guiado, o un ciclo automático reposo/leve/máxima.
+  const simPhaseRef = useRef<EMGPhaseType | null>(null);
+  const simProtocolRunningRef = useRef(false);
+  const simCalStepRef = useRef<"idle" | "reposo" | "mvc" | "done">("idle");
+
+  const handleSimulate = useCallback(() => {
+    serial.clearData();
+    setFrozen(false);
+    setPhaseMarkers([]);
+    setActivePhase(null);
+    serial.startSimulation(new EMGSimulator((t) => {
+      if (simCalStepRef.current === "reposo") return 0;
+      if (simCalStepRef.current === "mvc") return 1;
+      if (simPhaseRef.current) return SIM_PHASE_LEVEL[simPhaseRef.current];
+      if (simProtocolRunningRef.current) return 0; // cuenta regresiva del protocolo
+      return autoCycleLevel(t);
+    }));
+  }, [serial]);
+
+  const handleStopSimulation = useCallback(() => {
+    serial.stopSimulation();
+    setFrozen(true);
+  }, [serial]);
 
   const handlePlayStop = useCallback(() => {
     if (serial.recording) {
@@ -432,6 +472,8 @@ export function EMGMonitor() {
   // Al final (protocol-end) congelamos el gráfico y mostramos comparación.
   // Ver ProtocolRunner.tsx para el flujo completo.
   const handleProtocolStart = useCallback(() => {
+    simProtocolRunningRef.current = true;
+    simPhaseRef.current = null;
     setProtocolRunning(true);
     setFrozen(false);
     if (!serial.recording) serial.startRecording();
@@ -439,18 +481,24 @@ export function EMGMonitor() {
   }, [serial]);
 
   const handleProtocolStop = useCallback(() => {
+    simProtocolRunningRef.current = false;
+    simPhaseRef.current = null;
     setProtocolRunning(false);
   }, []);
 
   const handleProtocolEvent = useCallback((event: ProtocolEvent) => {
     const ts = serial.data.length > 0 ? serial.data[serial.data.length - 1].timestamp_ms : Date.now();
     if (event.type === "phase-start") {
+      simPhaseRef.current = event.phase;
       protocolPhaseStartRef.current.set(event.stepIndex, ts);
     } else if (event.type === "phase-end") {
       const startTs = protocolPhaseStartRef.current.get(event.stepIndex) ?? ts;
       const id = `proto-${nextMarkerId.current++}`;
       setPhaseMarkers(prev => [...prev, { id, type: event.phase, startMs: startTs, endMs: ts }]);
     } else if (event.type === "protocol-end") {
+      setFitAll(true); // mostrar todas las fases del protocolo, como en el informe
+      simProtocolRunningRef.current = false;
+      simPhaseRef.current = null;
       setProtocolRunning(false);
       setFrozen(true);
       setShowComparison(true);
@@ -491,6 +539,13 @@ export function EMGMonitor() {
   const calTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const calSamplesRef = useRef<number[]>([]);
   const calReposoRmsRef = useRef(0);
+  // El intervalo de calibración vive varios renders: leer siempre los datos
+  // actuales (antes leía el serial.data capturado al iniciar el paso).
+  const latestDataRef = useRef(serial.data);
+  latestDataRef.current = serial.data;
+  const simulatingRef = useRef(serial.simulating);
+  simulatingRef.current = serial.simulating;
+  simCalStepRef.current = calStep;
 
   const stopFullCalibration = useCallback(() => {
     if (calTimerRef.current) { clearInterval(calTimerRef.current); calTimerRef.current = null; }
@@ -506,7 +561,8 @@ export function EMGMonitor() {
     const startTime = Date.now();
 
     // Si es reposo, también calibrar offset en el backend
-    if (step === "reposo") {
+    // (en simulación no hay backend: la señal sintética ya viene centrada)
+    if (step === "reposo" && !simulatingRef.current) {
       invoke("emg_start_calibration", { durationSecs: 5.0 }).catch(() => {});
     }
 
@@ -516,7 +572,7 @@ export function EMGMonitor() {
       setCalStepProgress(Math.min(1, elapsed / durationMs));
 
       // Recoger RMS de las últimas muestras
-      const recent = serial.data.slice(-15);
+      const recent = latestDataRef.current.slice(-15);
       if (recent.length > 0) {
         const r = Math.sqrt(recent.reduce((s, d) => s + d.envelope * d.envelope, 0) / recent.length);
         calSamplesRef.current.push(r);
@@ -531,6 +587,7 @@ export function EMGMonitor() {
 
         if (step === "reposo") {
           calReposoRmsRef.current = avg;
+          if (simulatingRef.current) setIsCalibrated(true);
           runCalStep("mvc");
         } else {
           // Fijar umbrales VU
@@ -551,10 +608,10 @@ export function EMGMonitor() {
         }
       }
     }, 100);
-  }, [serial.data]);
+  }, [serial.stopRecording, serial.clearData]);
 
   const startFullCalibration = useCallback(() => {
-    if (!serial.isConnected) return;
+    if (!serial.isLive) return;
     // Iniciar grabación automáticamente si no está grabando
     if (!serial.recording) {
       serial.startRecording();
@@ -684,11 +741,11 @@ export function EMGMonitor() {
     });
   }, [phaseMarkers, serial.data]);
 
-  const statusText = !serial.isConnected
+  const statusText = !serial.isLive
     ? "Desconectado"
     : serial.recording && !frozen
-      ? "Recibiendo"
-      : frozen ? "Congelado" : "Conectado";
+      ? (serial.simulating ? "Simulando" : "Recibiendo")
+      : frozen ? "Congelado" : serial.simulating ? "Simulación" : "Conectado";
 
   // ADC config handler
   const handleAdcChange = useCallback((field: keyof ADCConfig, value: string) => {
@@ -703,7 +760,9 @@ export function EMGMonitor() {
       <PageHeader
         title="Monitor EMG"
         icon={<BicepsFlexed className="h-5 w-5 text-emg-400" />}
-        actions={<StatusBadge status={serial.isConnected ? "connected" : "disconnected"} />}
+        actions={serial.simulating
+          ? <StatusBadge status="testing" label="Simulación" />
+          : <StatusBadge status={serial.isConnected ? "connected" : "disconnected"} />}
       />
 
       {/* Controls bar */}
@@ -714,21 +773,35 @@ export function EMGMonitor() {
             selectedPort={serial.selectedPort}
             onPortChange={serial.setSelectedPort}
             onRefresh={serial.refreshPorts}
-            disabled={serial.isConnected}
+            disabled={serial.isLive}
           />
           {serial.isConnected ? (
             <Button onClick={handleDisconnect} variant="danger">
               <PlugZap className="h-4 w-4 mr-1" />Desconectar
             </Button>
           ) : (
-            <Button onClick={handleConnect} variant="primary">
+            <Button onClick={handleConnect} disabled={serial.simulating} variant="primary">
               <Plug className="h-4 w-4 mr-1" />Conectar
+            </Button>
+          )}
+          {serial.simulating ? (
+            <Button onClick={handleStopSimulation} variant="danger" title="Detener la señal sintética">
+              <Square className="h-4 w-4 mr-1" />Detener simulación
+            </Button>
+          ) : (
+            <Button
+              onClick={handleSimulate}
+              disabled={serial.isConnected}
+              variant="ghost"
+              title="Generar un EMG sintético de un músculo sano (sigue el protocolo y la calibración) para probar sin hardware"
+            >
+              <FlaskConical className="h-4 w-4 mr-1" />Simular
             </Button>
           )}
 
           <div className="h-6 w-px bg-surface-600" />
 
-          <Button onClick={handlePlayStop} disabled={!serial.isConnected} variant={serial.recording ? "danger" : "primary"}>
+          <Button onClick={handlePlayStop} disabled={!serial.isLive} variant={serial.recording ? "danger" : "primary"}>
             {serial.recording ? (<><Pause className="h-4 w-4 mr-1" />Stop</>) : (<><Play className="h-4 w-4 mr-1" />Play</>)}
           </Button>
           <Button onClick={handleClearData} disabled={serial.data.length === 0} variant="ghost" title="Limpiar registro">
@@ -752,7 +825,7 @@ export function EMGMonitor() {
                 onClick={() => setScalePreset(s)}
                 className={`px-1.5 py-0.5 text-[10px] rounded transition-colors ${scalePreset === s ? "bg-emg-500/30 text-emg-400 ring-1 ring-emg-500/40" : "bg-surface-700 text-secondary hover:text-primary"}`}
               >
-                \u00B1{s}
+                {"\u00B1"}{s}
               </button>
             ))}
           </div>
@@ -780,11 +853,19 @@ export function EMGMonitor() {
             <CardHeader>
               <div className="flex items-center justify-between w-full">
                 <span>Señal EMG</span>
-                <button onClick={handleFreeze} disabled={!serial.isConnected && serial.data.length === 0}
+                <div className="flex items-center gap-1">
+                <button onClick={() => setFitAll((v) => !v)}
+                  disabled={!(frozen || !serial.recording) || serial.data.length < 2}
+                  className={`flex items-center gap-1 px-2 py-1 text-xs rounded transition-colors disabled:opacity-30 ${fitAll ? "bg-emg-500/20 text-emg-400 ring-1 ring-emg-500/40" : "bg-surface-700 text-secondary hover:text-primary"}`}
+                  title="Con la señal congelada, mostrar todo el registro (todas las fases)">
+                  <Maximize2 className="h-3.5 w-3.5" />Ver todo
+                </button>
+                <button onClick={handleFreeze} disabled={!serial.isLive && serial.data.length === 0}
                   className={`p-1.5 rounded transition-colors disabled:opacity-30 ${frozen ? "bg-amber-500/20 text-amber-400 ring-1 ring-amber-500/40" : "bg-surface-700 text-secondary hover:text-primary"}`}
                   title={frozen ? "Descongelar" : "Congelar"}>
                   <Snowflake className="h-4 w-4" />
                 </button>
+                </div>
               </div>
             </CardHeader>
             <CardContent className="flex-1 flex min-h-0">
@@ -820,6 +901,7 @@ export function EMGMonitor() {
                   showRmsEnvelope={showRmsEnvelope}
                   showCalBar={showCalBar}
                   onAutoScaleChange={setAutoScaleValue}
+                  fitAll={fitAll}
                   className="h-full"
                 />
               </div>
@@ -898,7 +980,7 @@ export function EMGMonitor() {
                 onStart={handleProtocolStart}
                 onStop={handleProtocolStop}
                 onPhaseEvent={handleProtocolEvent}
-                canStart={serial.isConnected}
+                canStart={serial.isLive}
                 currentTimestampMs={serial.data.length > 0 ? serial.data[serial.data.length - 1].timestamp_ms : 0}
               />
             </CardContent>
@@ -978,7 +1060,7 @@ export function EMGMonitor() {
 
                 <button
                   onClick={calStep === "idle" || calStep === "done" ? startFullCalibration : stopFullCalibration}
-                  disabled={!serial.isConnected}
+                  disabled={!serial.isLive}
                   className="w-full px-2 py-1.5 text-xs rounded bg-emg-500/20 text-emg-400 hover:bg-emg-500/30 disabled:opacity-30 transition-colors"
                 >
                   {calStep === "idle"

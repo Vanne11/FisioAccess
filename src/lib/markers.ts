@@ -13,6 +13,8 @@ export interface PointMarker {
   kind: "point";
   type: PointType;
   timestamp_ms: number;
+  /** Puesto por la clasificación automática (se reemplaza al reclasificar) */
+  auto?: boolean;
 }
 
 export interface IntervalMarker {
@@ -109,6 +111,63 @@ export function detectQRSComplexes(markers: ECGMarker[]): QRSComplex[] {
   }
 
   return complexes;
+}
+
+/**
+ * Clasificación automática de ondas P, Q, R, S, T latido a latido.
+ *
+ * Parte de los picos R ya detectados y busca cada onda en una ventana
+ * fisiológica alrededor de R (adulto, ritmo sinusal):
+ *   Q: mínimo en los 60 ms previos a R
+ *   S: mínimo en los 70 ms posteriores a R
+ *   T: máximo entre R+150 ms y R+min(450 ms, 60 % del RR siguiente)
+ *   P: máximo entre R−min(280 ms, 40 % del RR previo) y Q−40 ms
+ * Se omiten los latidos cuyas ventanas quedan fuera del registro.
+ * Es una heurística pensada para trazados normales; en patologías
+ * (bloqueos, fibrilación, ondas invertidas) conviene revisar a mano.
+ */
+export function classifyECGWaves(
+  data: { timestamp_ms: number; value: number }[],
+  rPeaks: { index: number }[],
+): PointMarker[] {
+  if (data.length < 20 || rPeaks.length === 0) return [];
+  const msPerSample =
+    (data[data.length - 1].timestamp_ms - data[0].timestamp_ms) / (data.length - 1);
+  if (!(msPerSample > 0)) return [];
+  const n = (ms: number) => Math.round(ms / msPerSample);
+
+  const argExt = (from: number, to: number, sign: 1 | -1): number | null => {
+    if (from < 0 || to >= data.length || to <= from) return null;
+    let best = from;
+    for (let i = from + 1; i <= to; i++) {
+      if (sign * data[i].value > sign * data[best].value) best = i;
+    }
+    return best;
+  };
+
+  const out: PointMarker[] = [];
+  const mk = (type: PointType, i: number): PointMarker => ({
+    id: nextMarkerId(),
+    kind: "point",
+    type,
+    timestamp_ms: data[i].timestamp_ms,
+    auto: true,
+  });
+
+  for (let k = 0; k < rPeaks.length; k++) {
+    const r = rPeaks[k].index;
+    const rrPrev = k > 0 ? r - rPeaks[k - 1].index : rPeaks[k + 1] ? rPeaks[k + 1].index - r : n(800);
+    const rrNext = k < rPeaks.length - 1 ? rPeaks[k + 1].index - r : rrPrev;
+
+    const q = argExt(r - n(60), r - 1, -1);
+    const s = argExt(r + 1, r + n(70), -1);
+    const t = argExt(r + n(150), r + Math.min(n(450), Math.round(rrNext * 0.6)), 1);
+    const p = q !== null ? argExt(r - Math.min(n(280), Math.round(rrPrev * 0.4)), q - n(40), 1) : null;
+    if (q === null || s === null || t === null || p === null) continue;
+
+    out.push(mk("P", p), mk("Q", q), mk("R", r), mk("S", s), mk("T", t));
+  }
+  return out;
 }
 
 let _id = 0;

@@ -12,6 +12,8 @@ import {
   Download,
   Trash2,
   FileText,
+  FlaskConical,
+  Square,
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader, CardContent } from "@/components/ui/Card";
@@ -36,11 +38,13 @@ import {
   INTERVAL_TYPES,
   nextMarkerId,
   detectQRSComplexes,
+  classifyECGWaves,
 } from "@/lib/markers";
 import { exportECGAsPNG } from "@/lib/export";
 import { ReportPreview, type ReportData, captureCanvas } from "@/components/shared/ReportPreview";
 import { SampleRateDetector } from "@/utils/sampleRateDetector";
-import { detectADCType, calibrateFrom1mV, toMillivolts, adcToMvScale } from "@/utils/signalCalibrator";
+import { detectADCType, calibrateFrom1mV, toMillivolts, fromMillivolts, adcToMvScale } from "@/utils/signalCalibrator";
+import { ECGSimulator } from "@/lib/sim/ecgSim";
 import {
   useCalibrationStore,
   selectCalibrationConfig,
@@ -67,14 +71,34 @@ export function ECGMonitor() {
   const srDetectorRef = useRef(new SampleRateDetector());
   const [srInfo, setSrInfo] = useState(srDetectorRef.current.info);
 
-  // Actualizar detector con cada muestra nueva
+  // Actualizar detector con TODAS las muestras nuevas de cada lote (no solo la
+  // última: el flush llega cada 50 ms y eso medía ~20 Hz en vez de la Fs real).
+  const srLastTsRef = useRef<number | null>(null);
   useEffect(() => {
     const det = srDetectorRef.current;
-    if (serial.data.length === 0) return;
-    const last = serial.data[serial.data.length - 1];
-    det.addSample(last.timestamp_ms);
+    const data = serial.data;
+    if (data.length === 0) {
+      srLastTsRef.current = null;
+      return;
+    }
+    const lastTs = srLastTsRef.current;
+    if (lastTs !== null && data[data.length - 1].timestamp_ms < lastTs) {
+      // Timestamps reiniciados (reconexión / nueva simulación)
+      det.reset();
+      srLastTsRef.current = null;
+    }
+    let i = data.length;
+    const from = srLastTsRef.current;
+    if (from !== null) {
+      while (i > 0 && data[i - 1].timestamp_ms > from) i--;
+    } else {
+      i = 0;
+    }
+    if (i === data.length) return;
+    for (let j = i; j < data.length; j++) det.addSample(data[j].timestamp_ms);
+    srLastTsRef.current = data[data.length - 1].timestamp_ms;
     setSrInfo(det.info);
-  }, [serial.data.length]);
+  }, [serial.data]);
 
   // Autodeteccion de ADC (una vez, con suficientes datos)
   useEffect(() => {
@@ -121,29 +145,33 @@ export function ECGMonitor() {
   // --- R-peaks y BPM (throttled ~2Hz para no matar el CPU) ---
   const [rPeaks, setRPeaks] = useState<ReturnType<typeof detectRPeaks>>([]);
   const [calculatedBpm, setCalculatedBpm] = useState(0);
-  const peakTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // El intervalo lee la señal más reciente por ref: si dependiera de
+  // filteredData se reiniciaría en cada flush (50 ms) y nunca llegaría a 500 ms.
+  const filteredDataRef = useRef(filteredData);
+  filteredDataRef.current = filteredData;
+  const isLiveView = !frozen && serial.recording;
 
   useEffect(() => {
-    if (frozen || !serial.recording) {
-      // Calcular una vez cuando se congela
-      const peaks = detectRPeaks(filteredData);
-      setRPeaks(peaks);
-      setCalculatedBpm(calculateBPM(peaks));
-      return;
-    }
+    if (isLiveView) return;
+    // Congelado / detenido: calcular sobre lo que se ve
+    const peaks = detectRPeaks(filteredData);
+    setRPeaks(peaks);
+    setCalculatedBpm(calculateBPM(peaks));
+  }, [filteredData, isLiveView]);
+
+  useEffect(() => {
+    if (!isLiveView) return;
     // En vivo: recalcular cada 500ms
-    peakTimerRef.current = setInterval(() => {
-      const peaks = detectRPeaks(filteredData);
+    const timer = setInterval(() => {
+      const peaks = detectRPeaks(filteredDataRef.current);
       setRPeaks(peaks);
       setCalculatedBpm(calculateBPM(peaks));
     }, 500);
-    return () => {
-      if (peakTimerRef.current) clearInterval(peakTimerRef.current);
-    };
-  }, [filteredData, frozen, serial.recording]);
+    return () => clearInterval(timer);
+  }, [isLiveView]);
 
   // Priorizar BPM del firmware (tiempo real), fallback al calculado en frontend
-  const bpm = serial.firmwareBpm > 0 ? serial.firmwareBpm : calculatedBpm;
+  const bpm = !serial.simulating && serial.firmwareBpm > 0 ? serial.firmwareBpm : calculatedBpm;
 
   // --- Complejos QRS ---
   const qrsComplexes = useMemo(() => detectQRSComplexes(markers), [markers]);
@@ -158,6 +186,23 @@ export function ECGMonitor() {
     serial.stopRecording();
     await serial.disconnect();
   };
+
+  // Simulación: ECG de un adulto sano (ritmo sinusal ~72 lpm), convertido a
+  // cuentas de ADC con la calibración actual para que recorra el mismo camino
+  // (calibración + filtros + detección de R) que la señal del AD8232.
+  const handleSimulate = useCallback(() => {
+    serial.clearData();
+    srDetectorRef.current.reset();
+    setFrozen(false);
+    setMarkers([]);
+    const cfg = calibration;
+    serial.startSimulation(new ECGSimulator({ toRaw: (mv) => fromMillivolts(mv, cfg) }));
+  }, [serial, calibration]);
+
+  const handleStopSimulation = useCallback(() => {
+    serial.stopSimulation();
+    setFrozen(true);
+  }, [serial]);
 
   const handlePlayStop = useCallback(() => {
     if (serial.recording) {
@@ -218,6 +263,19 @@ export function ECGMonitor() {
   const handleDeleteMarker = useCallback((id: string) => {
     setMarkers((prev) => prev.filter((m) => m.id !== id));
   }, []);
+
+  // Clasificación automática sobre lo registrado (reemplaza la anterior,
+  // conserva las marcas manuales). Detiene la grabación para revisar las marcas
+  // sobre un trazo quieto.
+  const handleAutoClassify = useCallback(() => {
+    if (serial.recording) serial.stopRecording();
+    const peaks = detectRPeaks(filteredData);
+    const auto = classifyECGWaves(filteredData, peaks);
+    setMarkers((prev) => [...prev.filter((m) => !(m.kind === "point" && m.auto)), ...auto]);
+    setActiveTool(null);
+    setPendingIntervalStart(null);
+    setFrozen(true);
+  }, [filteredData, serial]);
 
   const handleClearMarkers = useCallback(() => {
     setMarkers([]);
@@ -318,11 +376,11 @@ export function ECGMonitor() {
     signalImage,
     signalLabel: "Trazado ECG",
   }), [bpm, totalSeconds, totalMin, totalSec, serial.data.length, sampleRate, sweepSpeed, qrsComplexes, filterConfig, signalImage]);
-  const statusText = !serial.isConnected
+  const statusText = !serial.isLive
     ? "Desconectado"
     : serial.recording && !frozen
-      ? "Recibiendo"
-      : frozen ? "Congelado" : "Conectado";
+      ? (serial.simulating ? "Simulando" : "Recibiendo")
+      : frozen ? "Congelado" : serial.simulating ? "Simulación" : "Conectado";
 
   return (
     <div className="flex flex-col h-full min-w-0 overflow-hidden">
@@ -330,7 +388,9 @@ export function ECGMonitor() {
         title="Monitor ECG"
         icon={<Heart className="h-5 w-5 text-ecg-400" />}
         actions={
-          <StatusBadge status={serial.isConnected ? "connected" : "disconnected"} />
+          serial.simulating
+            ? <StatusBadge status="testing" label="Simulación" />
+            : <StatusBadge status={serial.isConnected ? "connected" : "disconnected"} />
         }
       />
 
@@ -342,21 +402,35 @@ export function ECGMonitor() {
             selectedPort={serial.selectedPort}
             onPortChange={serial.setSelectedPort}
             onRefresh={serial.refreshPorts}
-            disabled={serial.isConnected}
+            disabled={serial.isLive}
           />
           {serial.isConnected ? (
             <Button onClick={handleDisconnect} variant="danger">
               <PlugZap className="h-4 w-4 mr-1" />Desconectar
             </Button>
           ) : (
-            <Button onClick={handleConnect} variant="primary">
+            <Button onClick={handleConnect} disabled={serial.simulating} variant="primary">
               <Plug className="h-4 w-4 mr-1" />Conectar
+            </Button>
+          )}
+          {serial.simulating ? (
+            <Button onClick={handleStopSimulation} variant="danger" title="Detener la señal sintética">
+              <Square className="h-4 w-4 mr-1" />Detener simulación
+            </Button>
+          ) : (
+            <Button
+              onClick={handleSimulate}
+              disabled={serial.isConnected}
+              variant="ghost"
+              title="Generar un ECG sintético de un paciente sano para probar el sistema sin hardware"
+            >
+              <FlaskConical className="h-4 w-4 mr-1" />Simular
             </Button>
           )}
 
           <div className="h-6 w-px bg-surface-600" />
 
-          <Button onClick={handlePlayStop} disabled={!serial.isConnected} variant={serial.recording ? "danger" : "primary"}>
+          <Button onClick={handlePlayStop} disabled={!serial.isLive} variant={serial.recording ? "danger" : "primary"}>
             {serial.recording ? (<><Pause className="h-4 w-4 mr-1" />Stop</>) : (<><Play className="h-4 w-4 mr-1" />Play</>)}
           </Button>
           <Button onClick={handleClearData} disabled={serial.data.length === 0} variant="ghost" title="Limpiar registro">
@@ -387,7 +461,7 @@ export function ECGMonitor() {
             <div className="flex items-center justify-between w-full">
               <span>Senal ECG</span>
               <div className="flex items-center gap-1">
-                <button onClick={handleFreeze} disabled={!serial.isConnected && serial.data.length === 0}
+                <button onClick={handleFreeze} disabled={!serial.isLive && serial.data.length === 0}
                   className={`p-1.5 rounded transition-colors disabled:opacity-30 ${frozen ? "bg-cyan-500/20 text-cyan-400 ring-1 ring-cyan-500/40" : "bg-surface-700 text-secondary hover:text-primary"}`}
                   title={frozen ? "Descongelar" : "Congelar"}>
                   <Snowflake className="h-4 w-4" />
@@ -509,6 +583,8 @@ export function ECGMonitor() {
                 onDeleteMarker={handleDeleteMarker}
                 onClearMarkers={handleClearMarkers}
                 pendingInterval={pendingIntervalStart !== null}
+                onAutoClassify={handleAutoClassify}
+                autoClassifyDisabled={filteredData.length < 500}
               />
             </CardContent>
           </Card>

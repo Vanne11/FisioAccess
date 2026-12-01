@@ -49,13 +49,23 @@ function niceGridInterval(range: number): { small: number; large: number } {
   return { small, large: small * 5 };
 }
 
+function isDarkColor(color: string): boolean {
+  const m = color.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i);
+  if (!m) return true;
+  const lum = (parseInt(m[1], 16) * 299 + parseInt(m[2], 16) * 587 + parseInt(m[3], 16) * 114) / 1000;
+  return lum < 140;
+}
+
 function getThemeColors() {
   const s = getComputedStyle(document.documentElement);
   const get = (v: string, fb: string) => s.getPropertyValue(v).trim() || fb;
+  const bg = get("--color-surface-950", "#020617");
   return {
-    bg: get("--color-surface-950", "#020617"),
+    bg,
     label: get("--color-secondary", "#64748b"),
-    trace: "#000000",
+    // Trazo negro "de papel" en temas claros; claro en temas oscuros (antes
+    // era siempre negro y en tema oscuro casi no se veía).
+    trace: isDarkColor(bg) ? "#e2e8f0" : "#000000",
     scrollBg: get("--color-surface-800", "#1e293b"),
     scrollFg: get("--color-surface-600", "#475569"),
   };
@@ -428,6 +438,19 @@ export function ECGCanvas({
     }
 
     // --- Marcadores puntuales ---
+    // Valor de la señal en un instante (búsqueda binaria) para ubicar la
+    // marca sobre la onda misma.
+    const valueAt = (ts: number): number | null => {
+      let a = 0;
+      let b = data.length - 1;
+      while (a < b) {
+        const mid = (a + b) >> 1;
+        if (data[mid].timestamp_ms < ts) a = mid + 1;
+        else b = mid;
+      }
+      const pt = data[a];
+      return pt && Math.abs(pt.timestamp_ms - ts) < 50 ? pt.value : null;
+    };
     for (const m of markers) {
       if (m.kind !== "point") continue;
       if (m.timestamp_ms < startTs || m.timestamp_ms > endTs) continue;
@@ -436,17 +459,35 @@ export function ECGCanvas({
 
       ctx.strokeStyle = color;
       ctx.lineWidth = 1;
-      ctx.globalAlpha = 0.5;
+      ctx.globalAlpha = 0.25;
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, chartH);
       ctx.stroke();
       ctx.globalAlpha = 1;
 
-      ctx.fillStyle = color;
-      ctx.font = "bold 11px monospace";
+      const v = valueAt(m.timestamp_ms);
+      ctx.font = "bold 12px monospace";
       ctx.textAlign = "center";
-      ctx.fillText(m.type, x, 14);
+      if (v === null) {
+        ctx.fillStyle = color;
+        ctx.fillText(m.type, x, 14);
+        continue;
+      }
+      const y = valueToY(v);
+      // Punto sobre la onda + letra: arriba para P/R/T/U, abajo para Q/S
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x, y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      const below = m.type === "Q" || m.type === "S";
+      const ly = Math.max(12, Math.min(chartH - 30, below ? y + 18 : y - 10));
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = theme.bg;
+      ctx.textBaseline = "middle";
+      ctx.strokeText(m.type, x, ly);
+      ctx.fillText(m.type, x, ly);
+      ctx.textBaseline = "alphabetic";
     }
 
     // --- Marcadores de intervalo (lineas + label) ---

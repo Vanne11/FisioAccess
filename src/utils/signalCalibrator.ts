@@ -112,6 +112,21 @@ export function toMillivolts(rawValue: number, config: CalibrationConfig): numbe
 }
 
 /**
+ * Inversa de toMillivolts: el valor crudo que el ADC entregaría para `mv`
+ * (redondeado y acotado al rango del ADC). Usado por el simulador de ECG.
+ */
+export function fromMillivolts(mv: number, config: CalibrationConfig): number {
+  const factor = config.calibrationFactor || 1;
+  if (config.adcBits === 0) return mv / factor;
+
+  const adcMax = (1 << config.adcBits) - 1;
+  const adcMid = adcMax / 2;
+  const voltage = (mv / factor / 1000) * config.hwGain;
+  const raw = Math.round((voltage / config.vRef) * adcMax + adcMid);
+  return Math.max(0, Math.min(adcMax, raw));
+}
+
+/**
  * Factor de escala para convertir valores ADC a mV (sin restar offset).
  * Usar con datos ya filtrados (el filtro HP remueve el DC).
  *

@@ -63,10 +63,18 @@ export function notch(fc: number, fs: number, Q = 30): BiquadCoeffs {
 export function applyBiquadInPlace(values: number[], coeffs: BiquadCoeffs): void {
   const { b0, b1, b2, a1, a2 } = coeffs;
   const n = values.length;
-  let x1 = 0,
-    x2 = 0,
-    y1 = 0,
-    y2 = 0;
+  if (n === 0) return;
+  // Arrancar en estado estacionario como si la entrada hubiera valido
+  // values[0] desde siempre. Con estado cero, el offset DC del ADC (~2048
+  // cuentas) producía un transitorio enorme al inicio del buffer que
+  // inflaba la desviación estándar y rompía la detección de picos R.
+  const x0 = values[0];
+  const den = 1 + a1 + a2;
+  const y0 = Math.abs(den) > 1e-12 ? (x0 * (b0 + b1 + b2)) / den : 0;
+  let x1 = x0,
+    x2 = x0,
+    y1 = y0,
+    y2 = y0;
 
   for (let i = 0; i < n; i++) {
     const x = values[i];
